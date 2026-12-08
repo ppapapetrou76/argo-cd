@@ -210,6 +210,38 @@ func (p *fakeProvider) Verify(_ context.Context, _ string, _ *settings.ArgoCDSet
 	return nil, nil
 }
 
+func TestClientApp_EndSessionEndpoint(t *testing.T) {
+	t.Run("published endpoint is returned", func(t *testing.T) {
+		oidcTestServer := test.GetOIDCTestServer(t, nil)
+		t.Cleanup(oidcTestServer.Close)
+
+		cdSettings := &settings.ArgoCDSettings{
+			URL:                       "https://argocd.example.com",
+			OIDCTLSInsecureSkipVerify: true,
+			OIDCConfigRAW: fmt.Sprintf(`
+name: Test
+issuer: %s
+clientID: test-client-id
+clientSecret: test-client-secret
+useEndSessionEndpoint: true`, oidcTestServer.URL),
+		}
+		app, err := NewClientApp(cdSettings, "", nil, "https://argocd.example.com", cache.NewInMemoryCache(24*time.Hour))
+		require.NoError(t, err)
+
+		endpoint, err := app.EndSessionEndpoint()
+		require.NoError(t, err)
+		assert.Equal(t, oidcTestServer.URL+"/logout", endpoint)
+	})
+
+	t.Run("empty discovery document returns no endpoint", func(t *testing.T) {
+		app := ClientApp{provider: &fakeProvider{}, settings: &settings.ArgoCDSettings{}}
+
+		endpoint, err := app.EndSessionEndpoint()
+		require.NoError(t, err)
+		assert.Empty(t, endpoint)
+	})
+}
+
 func TestHandleCallback(t *testing.T) {
 	app := ClientApp{provider: &fakeProvider{}, settings: &settings.ArgoCDSettings{}}
 

@@ -4,8 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -15,6 +20,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/argoproj/argo-cd/v3/common"
 	"github.com/argoproj/argo-cd/v3/test/e2e/fixture"
 	"github.com/argoproj/argo-cd/v3/util/localconfig"
 )
@@ -40,6 +46,9 @@ type Actions struct {
 
 	// lastError holds the error from the most recent action
 	lastError error
+
+	// lastLogoutRedirect holds the Location returned by the most recent HTTP logout
+	lastLogoutRedirect *url.URL
 }
 
 // getTokenStore initializes the token store
@@ -87,6 +96,8 @@ func (a *Actions) getSharedMockOIDCServer() *mockoidc.MockOIDC {
 		require.NoError(t, err)
 		mockServer, err = mockoidc.NewServer(rsaKey)
 		require.NoError(t, err)
+		err = mockServer.AddMiddleware(publishEndSessionEndpoint)
+		require.NoError(t, err)
 		err = mockServer.Start(ln, nil)
 		require.NoError(t, err)
 		t.Logf("OIDC server listening on %s", ln.Addr())
@@ -98,11 +109,43 @@ func (a *Actions) getSharedMockOIDCServer() *mockoidc.MockOIDC {
 	return mockServer
 }
 
+func publishEndSessionEndpoint(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != mockoidc.DiscoveryEndpoint {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		next.ServeHTTP(rec, r)
+		var discovery map[string]any
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &discovery) != nil {
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+			return
+		}
+		discovery["end_session_endpoint"] = mockServer.Issuer() + "/logout"
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(discovery)
+	})
+}
+
 // WithDirectOIDC configures ArgoCD with oidc.config pointing directly to
 // a shared mock OIDC server (bypassing Dex). Tests using this setup should
 // use LoginWithSSO to mint OIDC tokens programmatically. This exercises the IDP
 // token verification and revocation code path in SessionManager.VerifyToken.
 func (a *Actions) WithDirectOIDC() *Actions {
+	a.context.T().Helper()
+	return a.withDirectOIDC("")
+}
+
+// WithDirectOIDCEndSessionLogout is WithDirectOIDC with useEndSessionEndpoint set in oidc.config,
+// so logout redirects to the end_session_endpoint the mock OIDC server publishes.
+func (a *Actions) WithDirectOIDCEndSessionLogout() *Actions {
+	a.context.T().Helper()
+	return a.withDirectOIDC("useEndSessionEndpoint: true\n")
+}
+
+func (a *Actions) withDirectOIDC(extraConfig string) *Actions {
 	a.context.T().Helper()
 
 	m := a.getSharedMockOIDCServer()
@@ -113,8 +156,8 @@ func (a *Actions) WithDirectOIDC() *Actions {
 	// server on a different port, causing issuer mismatch errors.
 
 	// Configure oidc.config in argocd-cm pointing to the mock OIDC server
-	oidcConfig := fmt.Sprintf("name: Mock OIDC\nissuer: %s\nclientID: %s\nclientSecret: %s\n",
-		m.Issuer(), m.Config().ClientID, m.Config().ClientSecret)
+	oidcConfig := fmt.Sprintf("name: Mock OIDC\nissuer: %s\nclientID: %s\nclientSecret: %s\n%s",
+		m.Issuer(), m.Config().ClientID, m.Config().ClientSecret, extraConfig)
 
 	err := fixture.SetOIDCConfig(oidcConfig)
 	require.NoError(a.context.T(), err)
@@ -172,6 +215,37 @@ func (a *Actions) Logout(tokenName string) *Actions {
 	)
 	require.NoError(a.context.T(), err, "CLI logout failed: %s", output)
 
+	return a
+}
+
+// LogoutViaHTTP calls the /auth/logout endpoint with the named token as the auth cookie,
+// without following redirects, and records the Location the API server returns.
+func (a *Actions) LogoutViaHTTP(tokenName string) *Actions {
+	a.context.T().Helper()
+
+	token := a.getTokenStore()[tokenName]
+	require.NotEmpty(a.context.T(), token, "token %q not found; call Login or LoginWithSSO first", tokenName)
+
+	logoutURL := url.URL{Scheme: "http", Host: fixture.GetApiServerAddress(), Path: common.LogoutEndpoint}
+	req, err := http.NewRequestWithContext(a.context.T().Context(), http.MethodPost, logoutURL.String(), http.NoBody)
+	require.NoError(a.context.T(), err)
+	req.AddCookie(&http.Cookie{Name: common.AuthCookieName, Value: token})
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: fixture.IsRemote()},
+		},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	require.NoError(a.context.T(), err)
+	defer resp.Body.Close()
+
+	require.Equal(a.context.T(), http.StatusSeeOther, resp.StatusCode)
+	a.lastLogoutRedirect, err = resp.Location()
+	require.NoError(a.context.T(), err)
 	return a
 }
 

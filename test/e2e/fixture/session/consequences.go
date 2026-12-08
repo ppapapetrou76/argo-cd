@@ -1,7 +1,11 @@
 package session
 
 import (
+	"net/url"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/argoproj/argo-cd/v3/test/e2e/fixture"
 )
@@ -39,6 +43,41 @@ func (c *Consequences) AndCLIOutput(block func(output string, err error)) *Conse
 	c.context.T().Helper()
 	block(c.actions.lastOutput, c.actions.lastError)
 	return c
+}
+
+// LogoutShouldRedirectToEndSessionEndpoint asserts that the last LogoutViaHTTP redirected to the
+// mock OIDC server's end_session_endpoint with the named token as id_token_hint.
+func (c *Consequences) LogoutShouldRedirectToEndSessionEndpoint(tokenName string) *Consequences {
+	c.context.T().Helper()
+	location := c.logoutRedirect()
+	require.NotNil(c.context.T(), mockServer, "the mock OIDC server is not running; call WithDirectOIDC first")
+
+	query := location.Query()
+	location.RawQuery = ""
+	assert.Equal(c.context.T(), mockServer.Issuer()+"/logout", location.String())
+	assert.Equal(c.context.T(), c.actions.getTokenStore()[tokenName], query.Get("id_token_hint"))
+	assert.Equal(c.context.T(), mockServer.Config().ClientID, query.Get("client_id"))
+	assert.NotEmpty(c.context.T(), query.Get("post_logout_redirect_uri"))
+	return c
+}
+
+// LogoutShouldRedirectToArgoCD asserts that the last LogoutViaHTTP redirected back to Argo CD
+// rather than to the OIDC provider.
+func (c *Consequences) LogoutShouldRedirectToArgoCD() *Consequences {
+	c.context.T().Helper()
+	location := c.logoutRedirect()
+	if mockServer != nil {
+		assert.NotContains(c.context.T(), location.String(), mockServer.Issuer())
+	}
+	assert.Empty(c.context.T(), location.Query().Get("id_token_hint"))
+	return c
+}
+
+func (c *Consequences) logoutRedirect() *url.URL {
+	c.context.T().Helper()
+	require.NotNil(c.context.T(), c.actions.lastLogoutRedirect, "no logout redirect recorded; call LogoutViaHTTP first")
+	location := *c.actions.lastLogoutRedirect
+	return &location
 }
 
 // Given returns the Context to allow chaining back to setup.

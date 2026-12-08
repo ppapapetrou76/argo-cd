@@ -3,6 +3,7 @@ package logout
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -17,23 +18,30 @@ import (
 	"github.com/argoproj/argo-cd/v3/util/settings"
 )
 
-// NewHandler creates handler serving to do api/logout endpoint
-func NewHandler(settingsMrg *settings.SettingsManager, sessionMgr *session.SessionManager, rootPath, baseHRef string) *Handler {
+const defaultEndSessionLookupTimeout = 5 * time.Second
+
+// NewHandler creates handler serving to do api/logout endpoint. endSessionEndpoint looks up the OIDC
+// provider's end_session_endpoint and is used when useEndSessionEndpoint is set in oidc.config; it may be nil.
+func NewHandler(settingsMrg *settings.SettingsManager, sessionMgr *session.SessionManager, rootPath, baseHRef string, endSessionEndpoint func() (string, error)) *Handler {
 	return &Handler{
-		settingsMgr: settingsMrg,
-		rootPath:    rootPath,
-		baseHRef:    baseHRef,
-		verifyToken: sessionMgr.VerifyToken,
-		revokeToken: sessionMgr.RevokeToken,
+		settingsMgr:             settingsMrg,
+		rootPath:                rootPath,
+		baseHRef:                baseHRef,
+		verifyToken:             sessionMgr.VerifyToken,
+		revokeToken:             sessionMgr.RevokeToken,
+		endSessionEndpoint:      endSessionEndpoint,
+		endSessionLookupTimeout: defaultEndSessionLookupTimeout,
 	}
 }
 
 type Handler struct {
-	settingsMgr *settings.SettingsManager
-	rootPath    string
-	verifyToken func(ctx context.Context, tokenString string) (jwt.Claims, string, error)
-	revokeToken func(ctx context.Context, id string, expiringAt time.Duration) error
-	baseHRef    string
+	settingsMgr             *settings.SettingsManager
+	rootPath                string
+	verifyToken             func(ctx context.Context, tokenString string) (jwt.Claims, string, error)
+	revokeToken             func(ctx context.Context, id string, expiringAt time.Duration) error
+	baseHRef                string
+	endSessionEndpoint      func() (string, error)
+	endSessionLookupTimeout time.Duration
 }
 
 var (
@@ -141,11 +149,73 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if argoCDSettings.OIDCConfig() == nil || argoCDSettings.OIDCConfig().LogoutURL == "" || issuer == session.SessionManagerClaimsIssuer {
+	oidcConfig = argoCDSettings.OIDCConfig()
+	switch {
+	case oidcConfig == nil || issuer == session.SessionManagerClaimsIssuer:
 		http.Redirect(w, r, logoutRedirectURL, http.StatusSeeOther)
-	} else {
-		oidcConfig = argoCDSettings.OIDCConfig()
+	case oidcConfig.LogoutURL != "":
 		logoutURL := constructLogoutURL(oidcConfig.LogoutURL, tokenString, logoutRedirectURL)
 		http.Redirect(w, r, logoutURL, http.StatusSeeOther)
+	case oidcConfig.UseEndSessionEndpoint:
+		logoutURL := h.endSessionLogoutURL(r.Context(), tokenString, oidcConfig.ClientID, logoutRedirectURL)
+		if logoutURL == "" {
+			logoutURL = logoutRedirectURL
+		}
+		http.Redirect(w, r, logoutURL, http.StatusSeeOther)
+	default:
+		http.Redirect(w, r, logoutRedirectURL, http.StatusSeeOther)
 	}
+}
+
+func (h *Handler) endSessionLogoutURL(ctx context.Context, token, clientID, logoutRedirectURL string) string {
+	if h.endSessionEndpoint == nil {
+		log.Warn("useEndSessionEndpoint is set but no OIDC provider is available, redirecting to Argo CD")
+		return ""
+	}
+
+	type lookup struct {
+		endpoint string
+		err      error
+	}
+	result := make(chan lookup, 1)
+	go func() {
+		endpoint, err := h.endSessionEndpoint()
+		result <- lookup{endpoint: endpoint, err: err}
+	}()
+
+	timer := time.NewTimer(h.endSessionLookupTimeout)
+	defer timer.Stop()
+
+	var res lookup
+	select {
+	case res = <-result:
+	case <-timer.C:
+		log.Warnf("timed out after %s looking up the OIDC end_session_endpoint, redirecting to Argo CD", h.endSessionLookupTimeout)
+		return ""
+	case <-ctx.Done():
+		return ""
+	}
+
+	if res.err != nil {
+		log.Warnf("failed to look up the OIDC end_session_endpoint, redirecting to Argo CD: %v", res.err)
+		return ""
+	}
+	if res.endpoint == "" {
+		log.Warn("useEndSessionEndpoint is set but the OIDC provider does not publish an end_session_endpoint, redirecting to Argo CD")
+		return ""
+	}
+
+	endSessionURL, err := url.Parse(res.endpoint)
+	if err != nil {
+		log.Warnf("failed to parse the OIDC end_session_endpoint %q, redirecting to Argo CD: %v", res.endpoint, err)
+		return ""
+	}
+	query := endSessionURL.Query()
+	query.Set("id_token_hint", token)
+	if clientID != "" {
+		query.Set("client_id", clientID)
+	}
+	query.Set("post_logout_redirect_uri", logoutRedirectURL)
+	endSessionURL.RawQuery = query.Encode()
+	return endSessionURL.String()
 }

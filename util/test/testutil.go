@@ -181,6 +181,7 @@ func oidcMockHandler(t *testing.T, url string, tokenRequestPreHandler func(r *ht
   "jwks_uri": "%[1]s/keys",
   "userinfo_endpoint": "%[1]s/userinfo",
   "device_authorization_endpoint": "%[1]s/device/code",
+  "end_session_endpoint": "%[1]s/logout",
   "grant_types_supported": ["authorization_code"],
   "response_types_supported": ["code"],
   "subject_types_supported": ["public"],

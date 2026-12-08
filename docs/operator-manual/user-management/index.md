@@ -543,6 +543,27 @@ You are not required to specify a logoutRedirectURL as this is automatically gen
 > [!NOTE]
 > The post logout redirect URI may need to be whitelisted against your OIDC provider's client settings for ArgoCD.
 
+#### Using the provider's end session endpoint
+
+If your OIDC provider publishes an `end_session_endpoint` in its discovery document, you can let Argo CD use it instead of writing the logout URL by hand:
+
+```yaml
+  oidc.config: |
+    name: example-OIDC-provider
+    issuer: https://example-OIDC-provider.example.com
+    clientID: xxxxxxxxx
+    clientSecret: xxxxxxxxx
+    requestedScopes: ["openid", "profile", "email", "groups"]
+    useEndSessionEndpoint: true
+```
+
+On logout, Argo CD redirects the user to the provider's `end_session_endpoint` with the `id_token_hint`, `client_id` and `post_logout_redirect_uri` parameters set, following [OpenID Connect RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html).
+The post logout redirect URI is your base Argo CD URL plus root path, as with `{{logoutRedirectURL}}`.
+
+> [!NOTE]
+> When `logoutURL` is also set, `logoutURL` takes precedence. If the provider does not publish an `end_session_endpoint`, or the discovery document cannot be read, the user is redirected back to Argo CD and a warning is logged.
+> The setting applies to `oidc.config` only, not to the bundled Dex.
+
 ### Token Revocation and Session Management
 
 Argo CD implements server-side token revocation to enhance security when users log out. This is particularly important for SSO configurations using Dex or other OIDC providers.

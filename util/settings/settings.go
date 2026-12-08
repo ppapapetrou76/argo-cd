@@ -233,6 +233,7 @@ func (o *oidcConfig) toExported() *OIDCConfig {
 		RequestedScopes:          o.RequestedScopes,
 		RequestedIDTokenClaims:   o.RequestedIDTokenClaims,
 		LogoutURL:                o.LogoutURL,
+		UseEndSessionEndpoint:    o.UseEndSessionEndpoint,
 		RootCA:                   o.RootCA,
 		EnablePKCEAuthentication: o.EnablePKCEAuthentication,
 		DomainHint:               o.DomainHint,
@@ -254,6 +255,7 @@ type OIDCConfig struct {
 	RequestedScopes          []string               `json:"requestedScopes,omitempty"`
 	RequestedIDTokenClaims   map[string]*oidc.Claim `json:"requestedIDTokenClaims,omitempty"`
 	LogoutURL                string                 `json:"logoutURL,omitempty"`
+	UseEndSessionEndpoint    bool                   `json:"useEndSessionEndpoint,omitempty"`
 	RootCA                   string                 `json:"rootCA,omitempty"`
 	EnablePKCEAuthentication bool                   `json:"enablePKCEAuthentication,omitempty"`
 	DomainHint               string                 `json:"domainHint,omitempty"`

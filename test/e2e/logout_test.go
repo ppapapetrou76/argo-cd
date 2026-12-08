@@ -170,3 +170,28 @@ func TestLogoutRevokedOIDCTokenCannotAccessAPIs(t *testing.T) {
 			require.Contains(t, err.Error(), "token is revoked")
 		})
 }
+
+// TestLogoutRedirectsToEndSessionEndpoint verifies that with useEndSessionEndpoint set,
+// logging out an OIDC session redirects to the provider's end_session_endpoint.
+func TestLogoutRedirectsToEndSessionEndpoint(t *testing.T) {
+	sessionFixture.Given(t).
+		When().
+		WithDirectOIDCEndSessionLogout().
+		LoginWithSSO("token1").
+		LogoutViaHTTP("token1").
+		Then().
+		LogoutShouldRedirectToEndSessionEndpoint("token1")
+}
+
+// TestLogoutIgnoresEndSessionEndpointByDefault verifies that without useEndSessionEndpoint,
+// logging out an OIDC session redirects back to Argo CD even when the provider publishes
+// an end_session_endpoint.
+func TestLogoutIgnoresEndSessionEndpointByDefault(t *testing.T) {
+	sessionFixture.Given(t).
+		When().
+		WithDirectOIDC().
+		LoginWithSSO("token1").
+		LogoutViaHTTP("token1").
+		Then().
+		LogoutShouldRedirectToArgoCD()
+}
